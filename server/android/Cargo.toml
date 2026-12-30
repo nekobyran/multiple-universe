@@ -1,0 +1,17 @@
+[package]
+name = "astracraft-android-server"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "astracraft_server"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+astracraft-original-server = { path = ".." }
+jni = "=0.21.1"
+
+[profile.release]
+panic = "abort"
