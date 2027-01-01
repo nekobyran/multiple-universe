@@ -150,8 +150,8 @@ class _AvatarVisual(object):
         self.local = local
         self.actors = {}
         self.point = None
-        self.pose = None
-        self.pose_start = 0.0
+        self.clip = self.level = self.pending = self.transform = None
+        self.distance = 0.0
         self.character = None
         self.bullet_count = 0
         self.hook_active = False
@@ -186,55 +186,42 @@ class _AvatarVisual(object):
             for key, name in specs:
                 self.actors[key] = _load_model(name)
 
-    def _request(self, key):
-        if key not in self.actors:
-            actor = _load_model(key)
-            if actor is not None:
-                self.actors[key] = actor
-            return actor
-        return self.actors[key]
-
-    def frame(self, character, clip, index, count, x, y, z, yaw):
+    def body(self, character, clip, x, y, z, yaw):
         import local_lobby_action as actions
-        prefix = "char_" + character + "_"
-        key = prefix + clip + str(index)
-        old = self.visible_frame
-        if self.character != character:
-            for asset in list(self.actors):
-                if asset != old and asset.startswith("char_") and not asset.startswith(prefix):
-                    _destroy(self.actors.pop(asset))
-            self.character = character
-            self.warm = [prefix + name + str(i)
-                         for name, frames, _ in actions.CHARACTER_CLIPS
-                         if name in ("idle", "walk", "run")
-                         for i in range(frames)]
-            self.warm.reverse()
-        requested = key not in self.actors
-        actor = self._request(key)
-        if actor is not None and actor.has_tag("space_obj") and not actor.has_tag("loading_model"):
-            _place(actor, x, y, z, yaw)
-            if old != key:
-                self.visible_frame = key
-                if old is not None:
-                    self.hide(old)
-                    if not old.startswith(prefix):
-                        _destroy(self.actors.pop(old))
-        elif old is not None:
-            _place(self.actors[old], x, y, z, yaw)
-
-        # Request at most one new pose per tick, prioritizing the active clip.
-        if requested:
+        level = _lod(self.distance, self.level, self.local)
+        key = "char_%s_%s" % (character, level)
+        if self.pending is not None and self.pending != key:
+            _destroy(self.actors.pop(self.pending))
+            self.pending = None
+        if key != self.visible_frame:
+            if self.pending is None:
+                actor = _load_model(key)
+                if actor is not None:
+                    self.actors[key] = actor
+                    self.pending = key
+            candidate = self.actors.get(key)
+            if candidate is not None and candidate.has_tag("space_obj") and not candidate.has_tag("loading_model"):
+                # Start skinning before retiring the outgoing object.
+                _play(candidate, clip)
+                _place(candidate, x, y, z, yaw)
+                self.transform = (key, x, y, z, yaw)
+                previous = self.visible_frame
+                self.visible_frame, self.pending = key, None
+                self.character, self.level, self.clip = character, level, clip
+                if previous is not None:
+                    self.hide(previous)
+                    _destroy(self.actors.pop(previous))
+        if self.visible_frame is None:
             return
-        for ahead in (1, 2, 3):
-            upcoming = prefix + clip + str((index + ahead) % count)
-            if upcoming not in self.actors:
-                self._request(upcoming)
-                return
-        while self.warm:
-            upcoming = self.warm.pop()
-            if upcoming not in self.actors:
-                self._request(upcoming)
-                break
+        body = self.actors[self.visible_frame]
+        if self.clip != clip:
+            _play(body, clip)
+            self.clip = clip
+        if self.transform != (self.visible_frame, x, y, z, yaw):
+            _place(body, x, y, z, yaw)
+            self.transform = (self.visible_frame, x, y, z, yaw)
+        top = actions.CHARACTER_HEIGHTS[self.character][actions.CLIP_INDEX[clip]]
+        self.point = (x, y + top, z)
 
     def place(self, key, x, y, z, yaw=0.0, pitch=0.0, roll=0.0,
               visible=True):
@@ -261,49 +248,35 @@ NATIVE_WEAPONS = {
 GUN_REAR_OFFSET = 11.0
 
 
-def _character_clip(pose, phase, now, action, action_mod):
-    if pose == "talk":
-        clip = "talk"
-    elif pose in ("fly", "flight_dash"):
-        clip = "fly"
-    elif pose in ("jump", "hook"):
-        clip = "jump"
-    elif pose in ("dash", "air_dash"):
-        clip = "sprint"
-    elif pose == "run":
-        clip = "run"
-    elif pose in ("walk", "turn_left", "turn_right"):
-        clip = "walk"
-    else:
-        clip = "idle"
-    count, duration = None, None
-    for name, frames, seconds in action_mod.CHARACTER_CLIPS:
-        if name == clip:
-            count, duration = frames, seconds
-            break
-    if clip == "jump":
-        index = min(count - 1, int(phase * count))
-    elif clip == "talk":
-        index = int(phase / duration * count) % count
-    elif clip in ("walk", "run"):
-        sample = float(phase) % 1.0
-        index = int(sample * count) % count
-    elif clip == "sprint":
-        elapsed = getattr(action, "dash_elapsed", None)
-        if elapsed is None or elapsed <= 0.0:
-            elapsed = now
-        index = int(elapsed / duration * count) % count
-    else:
-        index = int(now / duration * count) % count
-    return clip, index
+def _lod(distance, current, local):
+    # Separate entry/exit thresholds keep a boundary crossing from thrashing.
+    if local:
+        return "near"
+    if distance < (420 if current == "near" else 340):
+        return "near"
+    if distance > (800 if current == "far" else 960):
+        return "far"
+    return "mid"
 
 
-def _show_character_frame(visual, character, clip, index, x, y, z, yaw):
-    import local_lobby_action as actions
-    top = actions.CHARACTER_HEIGHTS[character][actions.CLIP_INDEX[clip]]
-    visual.point = (x, y + top, z)
-    count = actions.CHARACTER_CLIPS[actions.CLIP_INDEX[clip]][1]
-    visual.frame(character, clip, index, count, x, y, z, yaw)
+def _play(actor, clip):
+    # ComponentModel.play_animation(anim, speed_rate, loop).
+    rate = {"walk": 1.34, "run": 1.47, "jump": 1.5, "sprint": 2.64}.get(clip, 1.0)
+    actor.model.play_animation(clip.encode("ascii"), rate, clip != "jump")
+
+
+def _character_clip(pose):
+    if pose in ("fly", "flight_dash"):
+        return "fly"
+    if pose in ("jump", "hook"):
+        return "jump"
+    if pose in ("dash", "air_dash"):
+        return "sprint"
+    if pose in ("turn_left", "turn_right"):
+        return "walk"
+    if pose in ("walk", "run", "talk"):
+        return pose
+    return "idle"
 
 
 def _right_hand(x, y, z, yaw, character, action_mod):
@@ -444,10 +417,7 @@ def _render_local(visual, x, y, z, yaw, phase, pose, extra, now):
     hook = extra.get("hook")
     aim_yaw = math.atan2(aim[0], aim[2])
     aim_pitch = -math.asin(_clamp(aim[1], -1.0, 1.0))
-    clip, frame_index = _character_clip(
-        pose, phase, now, action, action_mod)
-    _show_character_frame(
-        visual, character, clip, frame_index, x, y, z, yaw)
+    visual.body(character, _character_clip(pose), x, y, z, yaw)
 
     hand = _right_hand(x, y, z, yaw, character, action_mod)
     flight_dash = (getattr(action, "dash_kind", None) == "flight_dash"
@@ -538,11 +508,7 @@ def _render_local(visual, x, y, z, yaw, phase, pose, extra, now):
 
 def _render_remote(visual, x, y, z, yaw, phase, pose, now):
     import local_lobby_action as action_mod
-    clip, frame_index = _character_clip(
-        pose, phase, now, None, action_mod)
-    _show_character_frame(
-        visual, action_mod.CHARACTER_NEWBIE, clip, frame_index,
-        x, y, z, yaw)
+    visual.body(action_mod.CHARACTER_NEWBIE, _character_clip(pose), x, y, z, yaw)
 
 
 def avatar_update(hero, x, y, z, yaw, phase, pose, extra=None):
@@ -567,10 +533,10 @@ def avatar_update(hero, x, y, z, yaw, phase, pose, extra=None):
     speech = hud.overhead.messages.get(str(sender)) if hud is not None else None
     if pose == "idle" and speech and now - speech[1] < 5.0:
         pose, phase = "talk", now - speech[1]
-    if pose != visual.pose:
-        visual.pose, visual.pose_start = pose, now
-    if pose in ("jump", "hook"):
-        phase = min(1.0, now - visual.pose_start)
+    if not local:
+        from xgame import entity
+        camera = entity.get("camera").world_position
+        visual.distance = math.sqrt((camera.x - x)**2 + (camera.y - y)**2 + (camera.z - z)**2)
     if local:
         _render_local(visual, x, y, z, yaw, phase, pose, extra, now)
     else:

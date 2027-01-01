@@ -33,17 +33,8 @@ CHARACTER_NAMES = {
     "mouse": "铠鼠", "heavy": "大家伙", "firefly": "火萤", "pilot": "铁驭",
 }
 
-# Baked skeleton clips from the authored GLBs.  Each entry is
-# (clip name, sampled frame count, authored loop duration in seconds).
-CHARACTER_CLIPS = (
-    ("idle", 6, 4.4),
-    ("walk", 14, 34.0 / 30.0),
-    ("run", 14, 22.0 / 30.0),
-    ("sprint", 4, 19.0 / 30.0),
-    ("fly", 6, 42.0 / 30.0),
-    ("jump", 7, 1.5),
-    ("talk", 8, 88.0 / 30.0),
-)
+# Names in the per-character native animation bank.
+CHARACTER_CLIPS = ("idle", "walk", "run", "sprint", "fly", "jump", "talk")
 
 CHARACTER_MODELS = {
     character: "char_" + character for character in CHARACTERS
@@ -64,7 +55,7 @@ CHARACTER_HAND_RIGHT = {
 
 # Maximum sampled height per clip, in the same order as CHARACTER_CLIPS.
 # A steady anchor avoids making the name bob with each footstep.
-CLIP_INDEX = {spec[0]: i for i, spec in enumerate(CHARACTER_CLIPS)}
+CLIP_INDEX = {spec: i for i, spec in enumerate(CHARACTER_CLIPS)}
 CHARACTER_HEIGHTS = {
     "newbie": (60.1, 59.6, 58.4, 56.7, 51.5, 60.1, 60.1),
     "phantom": (60.1, 59.6, 58.4, 56.7, 55.3, 60, 60.1),
