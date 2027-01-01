@@ -1,0 +1,84 @@
+name: Deliver signed Lobby 135 ARM64
+on:
+  push:
+    tags: [v0.100.378-20270101-lobby-135]
+permissions:
+  contents: write
+jobs:
+  upload:
+    if: github.repository == 'nekobyran/multiple-universe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_REPO: ${{ github.repository }}
+      TAG: v0.100.378-20270101-lobby-135
+      APK: astracraft2-20270101-lobby-135.apk
+    steps:
+      - name: Read the signing certificate and release inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/contents/server/android/signing/client-signing-cert.der?ref=$GITHUB_SHA" --jq .content | base64 -d > expected.der
+          gh release download v0.100.378-20261230-r64 -p astracraft2-20261230-weapon-fixes-r64.apk -O base.apk
+          test "$(stat -c %s base.apk)" = 1906330773
+          gh release download "$TAG" -p 'lobby135.part00?'
+          cat lobby135.part00{0..6} > delta.z
+          test "$(stat -c %s delta.z)" = 171156736
+      - name: Restore the locally signed APK
+        run: |
+          set -eu
+          python3 - "$APK" <<'PY'
+          import struct
+          import zipfile
+          from pathlib import Path
+
+
+          def position(f, info):
+              f.seek(info.header_offset + 26)
+              n, extra = struct.unpack("<HH", f.read(4))
+              return f.tell() + n + extra
+
+
+          def restore(base, patch, out):
+              with base.open("rb") as source, zipfile.ZipFile(source) as apk:
+                  while out.tell() < 1995744891:
+                      n, length = struct.unpack("<HI", patch.read(6))
+                      if n:
+                          info = apk.getinfo(patch.read(n).decode())
+                          if info.compress_size != length:
+                              raise ValueError(info.filename)
+                          source.seek(position(source, info))
+                      stream = source if n else patch
+                      while length:
+                          data = stream.read(min(length, 1048576))
+                          if not data:
+                              raise EOFError("Incomplete transfer")
+                          out.write(data)
+                          length -= len(data)
+              if out.tell() != 1995744891 or patch.read(1):
+                  raise ValueError("Unexpected size")
+
+          import io
+          import sys
+          import zlib
+
+          delta = io.BytesIO(zlib.decompress(Path("delta.z").read_bytes()))
+          with open(sys.argv[1], "xb") as out:
+              restore(Path("base.apk"), delta, out)
+          PY
+      - name: Verify package and signer
+        run: |
+          set -euo pipefail
+          test "$(stat -c %s "$APK")" = 1995744891
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$signer" verify --print-certs-pem "$APK" > signer.txt
+          openssl x509 -in signer.txt -outform DER -out released.der
+          cmp expected.der released.der
+      - name: Attach the verified APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          gh release upload "$TAG" "$APK"
