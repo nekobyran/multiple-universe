@@ -56,6 +56,26 @@ def leave():
         hud.close()
 
 
+def public_speech(sender, name, text):
+    if _HUD is not None:
+        _HUD.overhead.receive(sender, name, text)
+
+
+def project_players(scene):
+    hud = _HUD
+    if hud is None or hud.root is None or hud.owner_scene is not scene:
+        return
+    import local_lobby_display
+    try:
+        hud.overhead.update(hud.root, scene, local_lobby_display._actors)
+        hud.plate_error = None
+    except Exception as error:
+        message = "玩家名称显示失败 %s" % error
+        if hud.plate_error != message:
+            print("[lobby-hud] %s" % message)
+            hud.plate_error = message
+
+
 def room_count(count):
     """Display the server-reported number of players in this lobby."""
     if _HUD is not None:
@@ -70,6 +90,9 @@ def match_cleared(reason=None):
 class _LobbyHud(object):
     def __init__(self, x, z, portals):
         import local_lobby_portals
+        from local_lobby_overhead import Overhead
+        self.overhead = Overhead()
+        self.plate_error = None
         self.x = x
         self.z = z
         self.root = None
@@ -217,6 +240,13 @@ class _LobbyHud(object):
             "queue", "取消匹配", size.width * .5, size.height - 94,
             250, 48, self._cancel_touch, native.PRIMARY)
         self._match_changed(self.queue.active)
+        # The minimap can be hidden in a pedestrian lobby. Subscribe even
+        # when its fast-chat controls have not been mounted.
+        import local_online_chat
+        if local_online_chat._CHANNEL[0] != 5:
+            import local_private_features
+            local_private_features._send("online_members", quiet=True,
+                                         fields={"silent": True})
 
     def _ensure_portal_models(self):
         if self.portal_models or self.portal_model_error or not self.queue.portals:

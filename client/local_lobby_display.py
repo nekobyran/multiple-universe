@@ -146,6 +146,10 @@ class _AvatarVisual(object):
     def __init__(self, local):
         self.local = local
         self.actors = {}
+        self.point = None
+        self.pose = None
+        self.pose_start = 0.0
+        self.character = None
         self.preloaded = False
         self.visible_frame = None
 
@@ -153,14 +157,6 @@ class _AvatarVisual(object):
         if self.preloaded:
             return
         self.preloaded = True
-        import local_lobby_action as action_mod
-        characters = (action_mod.CHARACTERS if self.local
-                      else (action_mod.CHARACTER_NEWBIE,))
-        for character in characters:
-            for clip, count, _duration in action_mod.CHARACTER_CLIPS:
-                for index in range(count):
-                    asset = "char_%s_%s%d" % (character, clip, index)
-                    self.actors[asset] = _load_model(asset)
         if self.local:
             specs = [
                 ("shell", "action_bullet_shell"),
@@ -187,6 +183,14 @@ class _AvatarVisual(object):
 
     def place(self, key, x, y, z, yaw=0.0, pitch=0.0, roll=0.0,
               visible=True):
+        if key.startswith("char_") and key not in self.actors:
+            character = key.split("_", 2)[1]
+            if self.character != character:
+                for asset in list(self.actors):
+                    if asset.startswith("char_"):
+                        _destroy(self.actors.pop(asset))
+                self.character = character
+            self.actors[key] = _load_model(key)
         _place(self.actors.get(key), x, y, z, yaw, pitch, roll, visible)
 
     def hide(self, key):
@@ -211,7 +215,9 @@ GUN_REAR_OFFSET = 11.0
 
 
 def _character_clip(pose, phase, now, action, action_mod):
-    if pose in ("fly", "flight_dash"):
+    if pose == "talk":
+        clip = "talk"
+    elif pose in ("fly", "flight_dash"):
         clip = "fly"
     elif pose in ("jump", "hook"):
         clip = "jump"
@@ -229,7 +235,9 @@ def _character_clip(pose, phase, now, action, action_mod):
             count, duration = frames, seconds
             break
     if clip == "jump":
-        index = 0
+        index = min(count - 1, int(phase * count))
+    elif clip == "talk":
+        index = int(phase / duration * count) % count
     elif clip in ("walk", "run"):
         sample = float(phase) % 1.0
         index = int(sample * count) % count
@@ -244,6 +252,9 @@ def _character_clip(pose, phase, now, action, action_mod):
 
 
 def _show_character_frame(visual, character, clip, index, x, y, z, yaw):
+    import local_lobby_action as actions
+    top = actions.CHARACTER_HEIGHTS[character][actions.CLIP_INDEX[clip]]
+    visual.point = (x, y + top, z)
     key = "char_%s_%s%d" % (character, clip, index)
     previous = visual.visible_frame
     if previous != key:
@@ -504,6 +515,19 @@ def avatar_update(hero, x, y, z, yaw, phase, pose, extra=None):
         visual = _AvatarVisual(local)
         _actors[hero.id] = visual
         visual.preload()
+    import local_lobby_hud
+    hud = local_lobby_hud._HUD
+    sender = hero.id
+    if local and hud is not None:
+        from xgame import module
+        sender = module.hero_data.get_hero_id()
+    speech = hud.overhead.messages.get(str(sender)) if hud is not None else None
+    if pose == "idle" and speech and now - speech[1] < 5.0:
+        pose, phase = "talk", now - speech[1]
+    if pose != visual.pose:
+        visual.pose, visual.pose_start = pose, now
+    if pose in ("jump", "hook"):
+        phase = min(1.0, now - visual.pose_start)
     if local:
         _render_local(visual, x, y, z, yaw, phase, pose, extra, now)
     else:

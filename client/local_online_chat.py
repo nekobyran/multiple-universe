@@ -314,6 +314,10 @@ def handle_event(event):
         if event.get("room_id") and _ROOM[0] and _pf()._text(event["room_id"]) != _ROOM[0]:
             return True
         message = "%s：%s" % (event.get("name", ""), event.get("message", ""))
+        if event.get("channel") == 5 and event.get("from"):
+            import local_lobby_hud
+            local_lobby_hud.public_speech(event["from"], event.get("name"),
+                                          event.get("message", ""))
         _record(message, event.get("from"), event.get("message_id"))
         return True
     if kind == "online_whisper":

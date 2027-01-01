@@ -250,6 +250,8 @@ class _AvatarSession(object):
         dt = min(max(float(dt), 0.0), 0.1)
         self._move(scene, dt)
         self._update_remote(scene, entity, dt)
+        import local_lobby_hud
+        local_lobby_hud.project_players(scene)
 
     def _bind_hero(self, hero):
         import math3d

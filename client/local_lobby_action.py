@@ -14,13 +14,14 @@ CHARACTER_NIGHTINGALE = "nightingale"
 CHARACTER_WINDSOUND = "windsound"
 CHARACTER_NETWORM = "networm"
 
-# The user's five authored 3D character models, in their numbered order.
+# The user's nine authored 3D character models, in their numbered order.
 CHARACTERS = (
     CHARACTER_NEWBIE,
     CHARACTER_PHANTOM,
     CHARACTER_NIGHTINGALE,
     CHARACTER_WINDSOUND,
     CHARACTER_NETWORM,
+    "mouse", "heavy", "firefly", "pilot",
 )
 
 CHARACTER_NAMES = {
@@ -29,6 +30,7 @@ CHARACTER_NAMES = {
     CHARACTER_NIGHTINGALE: "夜莺",
     CHARACTER_WINDSOUND: "风声",
     CHARACTER_NETWORM: "网虫",
+    "mouse": "铠鼠", "heavy": "大家伙", "firefly": "火萤", "pilot": "铁驭",
 }
 
 # Baked skeleton clips from the authored GLBs.  Each entry is
@@ -39,7 +41,8 @@ CHARACTER_CLIPS = (
     ("run", 8, 22.0 / 30.0),
     ("sprint", 4, 19.0 / 30.0),
     ("fly", 6, 42.0 / 30.0),
-    ("jump", 1, 1.5),
+    ("jump", 7, 1.5),
+    ("talk", 8, 88.0 / 30.0),
 )
 
 CHARACTER_MODELS = {
@@ -48,11 +51,30 @@ CHARACTER_MODELS = {
 
 # Right-hand anchor in the 60-unit lobby space, sampled from Hand.R at Idle.
 CHARACTER_HAND_RIGHT = {
-    CHARACTER_NEWBIE: (-8.49, 33.29, 0.21),
-    CHARACTER_PHANTOM: (-9.57, 33.59, 0.18),
-    CHARACTER_NIGHTINGALE: (-8.79, 31.75, 0.18),
-    CHARACTER_WINDSOUND: (-8.65, 32.69, 0.19),
-    CHARACTER_NETWORM: (-8.80, 33.05, 0.22),
+    "newbie": (-8.22, 32.26, 0.2),
+    "phantom": (-9.4, 33.07, 0.18),
+    "nightingale": (-8.79, 31.75, 0.18),
+    "windsound": (-8.72, 32.78, 0.19),
+    "networm": (-8.64, 32.47, 0.21),
+    "mouse": (-8.76, 31.87, 0.09),
+    "heavy": (-13.28, 34.32, -0.65),
+    "firefly": (-10.16, 33.58, -0.14),
+    "pilot": (-9.68, 32.29, 0.02),
+}
+
+# Maximum sampled height per clip, in the same order as CHARACTER_CLIPS.
+# A steady anchor avoids making the name bob with each footstep.
+CLIP_INDEX = {spec[0]: i for i, spec in enumerate(CHARACTER_CLIPS)}
+CHARACTER_HEIGHTS = {
+    "newbie": (60, 59.5, 58.2, 56.1, 51, 60.1, 60),
+    "phantom": (60.1, 59.6, 58.3, 56.4, 55.3, 60.1, 60.1),
+    "nightingale": (60.2, 59.6, 58.5, 56.8, 48.4, 60, 60.2),
+    "windsound": (60.1, 59.6, 58.3, 56.5, 50.9, 60, 60.1),
+    "networm": (60.1, 59.5, 58.1, 56.2, 50.3, 60, 60.1),
+    "mouse": (60.1, 59.6, 58.5, 56.6, 51, 59.9, 60.2),
+    "heavy": (60.1, 59.6, 59, 56.8, 55.9, 59.9, 60.2),
+    "firefly": (60.4, 59.7, 59.7, 57.3, 55.4, 60.2, 60.4),
+    "pilot": (60.1, 59.6, 59.3, 57, 52.5, 60.2, 60.1),
 }
 
 # Attack button icon per selected authored character.
@@ -62,6 +84,8 @@ CHARACTER_ICONS = {
     CHARACTER_NIGHTINGALE: "icon_cube/235",
     CHARACTER_WINDSOUND: "icon_cube/241",
     CHARACTER_NETWORM: "icon_cube/10107",
+    "mouse": "icon_cube/115", "heavy": "icon_cube/115",
+    "firefly": "icon_cube/115", "pilot": "icon_cube/115",
 }
 
 
