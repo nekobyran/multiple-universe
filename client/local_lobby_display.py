@@ -112,14 +112,17 @@ def _rotation_matrix(yaw, pitch=0.0, roll=0.0):
 def _place(actor, x, y, z, yaw=0.0, pitch=0.0, roll=0.0, visible=True):
     if actor is None:
         return
-    actor.set_visible(bool(visible))
     if not visible:
+        if actor.is_visible:
+            actor.set_visible(False)
         return
     import math3d
     matrix = math3d.matrix()
     matrix.rotation = _rotation_matrix(yaw, pitch, roll)
     matrix.translation = math3d.vector(x, y, z)
     actor.transformation = matrix
+    if not actor.is_visible:
+        actor.set_visible(True)
 
 
 def _hand_position(x, y, z, yaw, side=7.0):
@@ -150,6 +153,8 @@ class _AvatarVisual(object):
         self.pose = None
         self.pose_start = 0.0
         self.character = None
+        self.bullet_count = 0
+        self.hook_active = False
         self.preloaded = False
         self.visible_frame = None
 
@@ -181,21 +186,63 @@ class _AvatarVisual(object):
             for key, name in specs:
                 self.actors[key] = _load_model(name)
 
+    def _request(self, key):
+        if key not in self.actors:
+            actor = _load_model(key)
+            if actor is not None:
+                self.actors[key] = actor
+            return actor
+        return self.actors[key]
+
+    def frame(self, character, clip, index, count, x, y, z, yaw):
+        import local_lobby_action as actions
+        prefix = "char_" + character + "_"
+        key = prefix + clip + str(index)
+        old = self.visible_frame
+        if self.character != character:
+            for asset in list(self.actors):
+                if asset != old and asset.startswith("char_") and not asset.startswith(prefix):
+                    _destroy(self.actors.pop(asset))
+            self.character = character
+            self.warm = [prefix + name + str(i)
+                         for name, frames, _ in actions.CHARACTER_CLIPS
+                         if name in ("idle", "walk", "run")
+                         for i in range(frames)]
+            self.warm.reverse()
+        requested = key not in self.actors
+        actor = self._request(key)
+        if actor is not None and actor.has_tag("space_obj") and not actor.has_tag("loading_model"):
+            _place(actor, x, y, z, yaw)
+            if old != key:
+                self.visible_frame = key
+                if old is not None:
+                    self.hide(old)
+                    if not old.startswith(prefix):
+                        _destroy(self.actors.pop(old))
+        elif old is not None:
+            _place(self.actors[old], x, y, z, yaw)
+
+        # Request at most one new pose per tick, prioritizing the active clip.
+        if requested:
+            return
+        for ahead in (1, 2, 3):
+            upcoming = prefix + clip + str((index + ahead) % count)
+            if upcoming not in self.actors:
+                self._request(upcoming)
+                return
+        while self.warm:
+            upcoming = self.warm.pop()
+            if upcoming not in self.actors:
+                self._request(upcoming)
+                break
+
     def place(self, key, x, y, z, yaw=0.0, pitch=0.0, roll=0.0,
               visible=True):
-        if key.startswith("char_") and key not in self.actors:
-            character = key.split("_", 2)[1]
-            if self.character != character:
-                for asset in list(self.actors):
-                    if asset.startswith("char_"):
-                        _destroy(self.actors.pop(asset))
-                self.character = character
-            self.actors[key] = _load_model(key)
         _place(self.actors.get(key), x, y, z, yaw, pitch, roll, visible)
 
     def hide(self, key):
         actor = self.actors.get(key)
-        if actor is not None:
+        if actor is not None and actor.is_visible:
             actor.set_visible(False)
 
     def destroy(self):
@@ -255,13 +302,8 @@ def _show_character_frame(visual, character, clip, index, x, y, z, yaw):
     import local_lobby_action as actions
     top = actions.CHARACTER_HEIGHTS[character][actions.CLIP_INDEX[clip]]
     visual.point = (x, y + top, z)
-    key = "char_%s_%s%d" % (character, clip, index)
-    previous = visual.visible_frame
-    if previous != key:
-        if previous is not None:
-            visual.hide(previous)
-        visual.visible_frame = key
-    visual.place(key, x, y, z, yaw, 0.0, 0.0, True)
+    count = actions.CHARACTER_CLIPS[actions.CLIP_INDEX[clip]][1]
+    visual.frame(character, clip, index, count, x, y, z, yaw)
 
 
 def _right_hand(x, y, z, yaw, character, action_mod):
@@ -334,8 +376,10 @@ def _render_targets(action, now):
 def _render_bullets(visual, action, aim_yaw, aim_pitch):
     bullets = [effect for effect in getattr(action, "effects", ())
                if effect.get("kind") == "bullet"]
-    for index in range(_BULLET_POOL):
-        if index >= len(bullets):
+    active = min(len(bullets), _BULLET_POOL)
+    previous, visual.bullet_count = visual.bullet_count, active
+    for index in range(max(active, previous)):
+        if index >= active:
             visual.hide("bullet_%d" % index)
             continue
         effect = bullets[index]
@@ -352,12 +396,9 @@ def _render_bullets(visual, action, aim_yaw, aim_pitch):
 
 
 def _render_hook(visual, hook, hand):
-    if not hook:
-        visual.hide("hook_head")
-        for index in range(_HOOK_SEGMENTS):
-            visual.hide("hook_segment_%d" % index)
+    if not hook and not visual.hook_active:
         return
-    phase = hook.get("phase")
+    phase = hook.get("phase") if hook else None
     if phase == "pull_self":
         end = hook.get("anchor")
     elif phase == "reel_object":
@@ -366,10 +407,12 @@ def _render_hook(visual, hook, hand):
     else:
         end = None
     if end is None:
+        visual.hook_active = False
         visual.hide("hook_head")
         for index in range(_HOOK_SEGMENTS):
             visual.hide("hook_segment_%d" % index)
         return
+    visual.hook_active = True
     dx, dy, dz = end[0] - hand[0], end[1] - hand[1], end[2] - hand[2]
     length = math.sqrt(dx * dx + dy * dy + dz * dz)
     if length <= 0.0001:
