@@ -4,6 +4,7 @@
 * Adds 144帧 and 无限帧 choices next to the original 30/60 checkboxes.
 * Restores the hidden Android 动态光照 switch with working HDR/Bloom slots.
 * Adds 高质光影: 2048 cascade shadow maps with PCF through engine APIs.
+* Starts at native resolution with FXAA and adjusts render scale from rendered frames.
 
 Python 2.7 compatible; every hook is wrapped so a failure only logs.
 """
@@ -12,10 +13,12 @@ from __future__ import unicode_literals
 
 import game3d
 import common.configuration as configuration
+import time
 
 SECTION = "local-graphics"
 KEY = "frame_cap"
 ENHANCED_KEY = "enhanced_light"
+NATIVE_KEY = "native_resolution"
 NO_OVERRIDE = -1
 UNLIMITED = 0
 FPS_144 = 144
@@ -27,12 +30,36 @@ SHADOW_QUALITY_ENHANCED = 3
 SHADOW_WIDTH_ENHANCED = 1.0 / 2048.0
 PCF_LEVEL_ENHANCED = 3
 RESTORE_DELAY = 1.5
+ADAPTIVE_MIN_SCALE = 700
+ADAPTIVE_MAX_SCALE = 1000
+ADAPTIVE_START_SCALE = 1000
+ADAPTIVE_DOWN_STEP = 100
+ADAPTIVE_UP_STEP = 50
+ADAPTIVE_SAMPLE_SECONDS = 1.0
+ADAPTIVE_WARMUP_SECONDS = 1.5
+ADAPTIVE_SLOW_RATIO = 0.90
+ADAPTIVE_SEVERE_RATIO = 0.85
+ADAPTIVE_FAST_RATIO = 0.97
 
 _APPLYING = []
 _SHADOW_STATE = {"light": None, "quality": None, "width": None}
 _FXAA_FORCED = [False]
 _PENDING_RESTORE = [False]
 _RESTORE_TIMER = [None]
+_RUNTIME = [False]
+_ADAPTIVE_ACTIVE = [False]
+_RESOLUTION_APPLYING = [False]
+_LAST_RESOLUTION_APPLY = [0.0]
+_ADAPTIVE = {
+    "generation": 0,
+    "scale": ADAPTIVE_START_SCALE,
+    "started": 0.0,
+    "last_time": None,
+    "last_frame": None,
+    "low": 0,
+    "high": 0,
+    "timer": None,
+}
 
 
 def _log(text):
@@ -260,6 +287,84 @@ def _choose(panel, slot):
     _log("selected %r" % (value,))
 
 
+def _choose_native(panel):
+    _store_flag(NATIVE_KEY, 1)
+    _ADAPTIVE["scale"] = ADAPTIVE_START_SCALE
+    _apply_native_runtime(True)
+    _sync_resolution(panel)
+    _log("selected native resolution")
+
+
+def _sync_resolution(panel):
+    if panel is None:
+        return
+    widget = getattr(panel, "_local_native_resolution_widget", None)
+    if widget is None:
+        return
+    native = _native_enabled()
+    _set_visual(widget, native)
+    if not native:
+        return
+    for index in range(3):
+        wrapper = getattr(panel, "dpi_%d" % index, None)
+        if wrapper is None:
+            continue
+        getter = getattr(wrapper, "get_obj", None)
+        _set_visual(getter() if callable(getter) else wrapper, False)
+        setter = getattr(wrapper, "set_state", None)
+        if callable(setter):
+            setter(0)
+
+
+def _clone_native_checkbox(panel, row, base, offset):
+    node = base.clone(panel)
+    x, y = _position(base)
+    try:
+        node.set_position(x + offset, y)
+    except Exception as exc:  # noqa: BLE001
+        _log("native resolution position failed: %r" % (exc,))
+    _set_label(node, "原生分辨率")
+    _set_visual(node, _native_enabled())
+    node.set_visible(True)
+    node.goc_event.reg_click_cb(lambda _widget=None: _choose_native(panel))
+    try:
+        row.add_child(node, 10, "LocalNativeResolution")
+        _log("native resolution choice added base=%r row=%r" % (
+            type(base), type(row)))
+    except Exception as exc:  # noqa: BLE001
+        _log("native resolution add_child failed: %r" % (exc,))
+    return node
+
+
+def _install_resolution_option(panel):
+    if getattr(panel, "_local_native_resolution_widget", None) is not None:
+        return
+    if not _resolution_api_available():
+        _log("native resolution choice skipped: engine API unavailable")
+        return
+    picture = _picture(panel)
+    row = _node(picture, "PanelDetail7")
+    zero = _node(picture, "PanelDetail7/CheckBox0")
+    one = _node(picture, "PanelDetail7/CheckBox1")
+    two = _node(picture, "PanelDetail7/CheckBox2")
+    if row is None or zero is None or one is None or two is None:
+        _log("native resolution choice missing row=%r boxes=%r" % (
+            row, (zero, one, two)))
+        return
+    x0, _y0 = _position(zero)
+    x1, _y1 = _position(one)
+    x2, _y2 = _position(two)
+    spacing = x2 - x1
+    if abs(spacing) < 1.0:
+        spacing = x1 - x0
+    if abs(spacing) < 1.0:
+        spacing = 300.0
+    panel._local_native_resolution_widget = _clone_native_checkbox(
+        panel, row, two, spacing)
+    _log("native resolution row width=%r picture=%r positions=%r" % (
+        _widget_width(row), _widget_width(picture), ((x0, x1, x2), spacing)))
+
+
 def _sync(panel):
     stored = _stored()
     ours = stored in (FPS_144, UNLIMITED)
@@ -436,7 +541,8 @@ def _scene_cascade_enabled(scene):
 def _set_render_pass(name, enabled):
     module = _render_module()
     setter = getattr(module, "set_post_process_active", None)
-    if not callable(setter) or not _postprocess_supported(name):
+    if not callable(setter):
+        _log("postprocess setter missing name=%s" % (name,))
         return False
     if enabled:
         enable = getattr(module, "enable_postprocess", None)
@@ -461,9 +567,19 @@ def _set_render_pass(name, enabled):
         except Exception as exc:  # noqa: BLE001
             _log("pass %s slot %d failed: %r" % (name, slot, exc))
             return applied
-        if result is False:
-            return applied
-        applied = True
+        _log("pass %s slot %d enabled=%r result=%r" % (
+            name, slot, bool(enabled), result))
+        if result is not False:
+            applied = True
+    if not applied:
+        support = None
+        checker = getattr(module, "is_support_post_process", None)
+        if callable(checker):
+            try:
+                support = checker(name)
+            except Exception as exc:  # noqa: BLE001
+                support = "error:%r" % (exc,)
+        _log("pass %s unavailable support=%r" % (name, support))
     return applied
 
 
@@ -498,12 +614,298 @@ def _original_fxaa_enabled():
 
 def _apply_fxaa_forced(enabled):
     if enabled:
-        if _set_render_pass("fxaa", True):
+        applied = _set_render_pass("fxaa", True)
+        if applied:
             _FXAA_FORCED[0] = True
-        return
+        _log("fxaa forced applied=%r" % (applied,))
+        return applied
     if _FXAA_FORCED[0]:
-        _set_render_pass("fxaa", _original_fxaa_enabled())
-        _FXAA_FORCED[0] = False
+        restored = _set_render_pass("fxaa", _original_fxaa_enabled())
+        if restored:
+            _FXAA_FORCED[0] = False
+        _log("fxaa forced restore=%r" % (restored,))
+        return restored
+    return False
+
+
+def _native_requested():
+    return _stored_flag(NATIVE_KEY, 1) == 1
+
+
+def _resolution_api_available():
+    if not callable(getattr(game3d, "set_resolution", None)):
+        return False
+    module = _platform_module()
+    platform_class = getattr(module, "Platform", None) if module else None
+    return callable(getattr(platform_class, "refresh_resolution", None))
+
+
+def _native_enabled():
+    return _native_requested() and _resolution_api_available()
+
+
+def _screen_module():
+    try:
+        import screen
+    except ImportError:
+        try:
+            from common import screen
+        except ImportError:
+            return None
+    return screen
+
+
+def _physical_resolution(instance):
+    raw = None
+    getter = getattr(instance, "get_device_keydata", None)
+    if callable(getter):
+        try:
+            raw = getter("static_resolution", None)
+        except Exception as exc:
+            _log("static resolution read failed: %r" % (exc,))
+    screen = _screen_module()
+    if raw is None and screen is not None:
+        getter = getattr(screen, "get_physics_window_size", None)
+        if callable(getter):
+            try:
+                raw = getter()
+            except Exception as exc:  # noqa: BLE001
+                _log("physical size read failed: %r" % (exc,))
+    if raw is None:
+        getter = getattr(game3d, "get_window_size", None)
+        if callable(getter):
+            try:
+                raw = getter()
+            except Exception as exc:  # noqa: BLE001
+                _log("window size read failed: %r" % (exc,))
+    try:
+        width, height = int(raw[0]), int(raw[1])
+    except (TypeError, ValueError, IndexError) as exc:
+        _log("invalid render dimensions: %r" % (exc,))
+        return None
+    if width <= 1 or height <= 1:
+        return None
+    return width, height
+
+
+def _minimum_render_width(instance, ratio):
+    minimum_width = 960
+    minimum_height = 540
+    getter = getattr(instance, "get_optimize_keydata", None)
+    if callable(getter):
+        try:
+            value = getter("min_width", minimum_width)
+            if value is not None:
+                minimum_width = int(value)
+        except Exception as exc:
+            _log("minimum render width unavailable: %r" % (exc,))
+        try:
+            value = getter("min_height", minimum_height)
+            if value is not None:
+                minimum_height = int(value)
+        except Exception as exc:
+            _log("minimum render height unavailable: %r" % (exc,))
+    return max(minimum_width, int(minimum_height / max(ratio, 0.01)))
+
+
+def _scaled_resolution(raw, scale, instance):
+    width, height = raw
+    if scale >= ADAPTIVE_MAX_SCALE:
+        return width, height
+    ratio = float(height) / float(width)
+    target_width = int(round(width * float(scale) / 1000.0))
+    target_width = max(target_width, _minimum_render_width(instance, ratio))
+    target_width = min(target_width, width)
+    target_height = int(round(target_width * ratio))
+    return target_width, max(1, min(target_height, height))
+
+
+def _apply_native_resolution(instance):
+    raw = _physical_resolution(instance)
+    if raw is None:
+        _log("native resolution skipped: physical size unavailable")
+        return False
+    scale = int(_ADAPTIVE["scale"])
+    width, height = _scaled_resolution(raw, scale, instance)
+    screen = _screen_module()
+    _RESOLUTION_APPLYING[0] = True
+    _LAST_RESOLUTION_APPLY[0] = time.time()
+    try:
+        if screen is not None:
+            setter = getattr(screen, "set_window_size", None)
+            if callable(setter):
+                setter(width, height)
+            setter = getattr(screen, "set_physics_window_size", None)
+            if callable(setter):
+                setter(raw[0], raw[1])
+        result = game3d.set_resolution(width, height)
+    except Exception as exc:  # noqa: BLE001
+        _log("native resolution %dx%d failed: %r" % (width, height, exc))
+        return False
+    finally:
+        _RESOLUTION_APPLYING[0] = False
+    _log("native resolution raw=%dx%d scale=%d render=%dx%d result=%r" % (
+        raw[0], raw[1], scale, width, height, result))
+    return result is not False
+
+
+def _refresh_resolution_quality():
+    module = _platform_module()
+    refresh = getattr(module, "refresh_resolution", None) if module else None
+    if not callable(refresh):
+        return False
+    try:
+        refresh()
+        return True
+    except Exception as exc:  # noqa: BLE001
+        _log("refresh resolution failed: %r" % (exc,))
+        return False
+
+
+def _adaptive_step(scale, low, high, fps, target):
+    scale = max(ADAPTIVE_MIN_SCALE, min(ADAPTIVE_MAX_SCALE, int(scale)))
+    if fps < target * ADAPTIVE_SEVERE_RATIO:
+        lowered = max(ADAPTIVE_MIN_SCALE, scale - ADAPTIVE_DOWN_STEP)
+        return lowered, 0, 0, lowered != scale
+    if fps < target * ADAPTIVE_SLOW_RATIO:
+        low += 1
+        high = 0
+        if low >= 2:
+            lowered = max(ADAPTIVE_MIN_SCALE, scale - ADAPTIVE_DOWN_STEP)
+            return lowered, 0, 0, lowered != scale
+        return scale, low, high, False
+    if fps >= target * ADAPTIVE_FAST_RATIO:
+        high += 1
+        low = 0
+        if high >= 2 and scale < ADAPTIVE_MAX_SCALE:
+            raised = min(ADAPTIVE_MAX_SCALE, scale + ADAPTIVE_UP_STEP)
+            return raised, 0, 0, True
+        return scale, low, high, False
+    return scale, 0, 0, False
+
+
+def _adaptive_target_fps(instance=None):
+    cap = _stored()
+    if cap == 30:
+        return 30.0
+    if cap in (FPS_144, UNLIMITED):
+        return 60.0
+    if cap != NO_OVERRIDE:
+        return float(min(60, max(30, cap)))
+    getter = getattr(instance, "get_value_from_game_setting", None)
+    if callable(getter):
+        try:
+            value = int(getter("frame"))
+            if value in (30, 60):
+                return float(value)
+        except Exception as exc:
+            _log("frame setting unavailable: %r" % (exc,))
+    return 60.0
+
+
+def _adaptive_arm(generation):
+    if not _ADAPTIVE_ACTIVE[0] or generation != _ADAPTIVE["generation"]:
+        return
+    try:
+        from utils import timer
+        _ADAPTIVE["timer"] = timer.once(
+            ADAPTIVE_SAMPLE_SECONDS, _safe_adaptive_tick, generation)
+    except Exception as exc:  # noqa: BLE001
+        _log("adaptive timer unavailable: %r" % (exc,))
+
+
+def _adaptive_stop():
+    _ADAPTIVE_ACTIVE[0] = False
+    _ADAPTIVE["generation"] = int(_ADAPTIVE["generation"]) + 1
+    _ADAPTIVE["last_time"] = None
+    _ADAPTIVE["last_frame"] = None
+    _ADAPTIVE["low"] = 0
+    _ADAPTIVE["high"] = 0
+    _ADAPTIVE["timer"] = None
+
+
+def _adaptive_start(reset_scale=True):
+    if not _native_enabled():
+        _adaptive_stop()
+        return
+    if not callable(getattr(game3d, "get_frame_count", None)):
+        _adaptive_stop()
+        _ADAPTIVE["scale"] = ADAPTIVE_START_SCALE
+        _log("render counter unavailable, using fixed native resolution")
+        return
+    _ADAPTIVE["generation"] = int(_ADAPTIVE["generation"]) + 1
+    generation = _ADAPTIVE["generation"]
+    _ADAPTIVE_ACTIVE[0] = True
+    if reset_scale:
+        _ADAPTIVE["scale"] = ADAPTIVE_START_SCALE
+    _ADAPTIVE["started"] = time.time()
+    _ADAPTIVE["last_time"] = None
+    _ADAPTIVE["last_frame"] = None
+    _ADAPTIVE["low"] = 0
+    _ADAPTIVE["high"] = 0
+    _ADAPTIVE["timer"] = None
+    _adaptive_arm(generation)
+
+
+def _adaptive_tick(generation):
+    if not _ADAPTIVE_ACTIVE[0] or generation != _ADAPTIVE["generation"]:
+        return
+    if not _native_enabled():
+        _adaptive_stop()
+        return
+    try:
+        now = time.time()
+        # The scene counter runs at physics frequency, even when rendering at 60 Hz.
+        frame = int(game3d.get_frame_count())
+        if now - _ADAPTIVE["started"] < ADAPTIVE_WARMUP_SECONDS:
+            _ADAPTIVE["last_time"] = now
+            _ADAPTIVE["last_frame"] = frame
+            return
+        last_time = _ADAPTIVE["last_time"]
+        last_frame = _ADAPTIVE["last_frame"]
+        _ADAPTIVE["last_time"] = now
+        _ADAPTIVE["last_frame"] = frame
+        if last_time is None or last_frame is None:
+            return
+        elapsed = now - last_time
+        if elapsed <= 0.0 or elapsed > 3.0:
+            return
+        frames = frame - last_frame
+        if frames <= 0:
+            return
+        fps = float(frames) / elapsed
+        module = _platform_module()
+        instance = getattr(module, "_platform_instance", None) if module else None
+        target = _adaptive_target_fps(instance)
+        scale, low, high, changed = _adaptive_step(
+            _ADAPTIVE["scale"], _ADAPTIVE["low"], _ADAPTIVE["high"], fps, target)
+        _ADAPTIVE["scale"], _ADAPTIVE["low"], _ADAPTIVE["high"] = scale, low, high
+        if changed:
+            _log("adaptive fps=%.1f target=%.1f scale=%d" % (fps, target, scale))
+            _ADAPTIVE["started"] = now
+            _ADAPTIVE["last_time"] = None
+            _ADAPTIVE["last_frame"] = None
+            _refresh_resolution_quality()
+    finally:
+        if _ADAPTIVE_ACTIVE[0] and generation == _ADAPTIVE["generation"]:
+            _adaptive_arm(generation)
+
+
+def _safe_adaptive_tick(generation):
+    try:
+        _adaptive_tick(generation)
+    except Exception as exc:  # noqa: BLE001
+        _log("adaptive tick failed: %r" % (exc,))
+
+
+def _apply_native_runtime(reset_scale=True):
+    if not _native_enabled():
+        _adaptive_stop()
+        return False
+    _adaptive_start(reset_scale)
+    applied_resolution = _refresh_resolution_quality()
+    _apply_fxaa_forced(True)
+    return applied_resolution
 
 
 def _set_world_flag(name, value):
@@ -715,18 +1117,25 @@ def _apply_enhanced(enabled, scene=None, persist=False):
         _log("enhanced lighting on")
         return
     _apply_hdr_engine(_hdr_enabled_saved())
-    _apply_fxaa_forced(False)
+    _apply_fxaa_forced(_native_enabled())
     _apply_builtin_shadow(_shadow_enabled_saved(), scene)
     _log("enhanced lighting off")
 
 
-def _restore_saved_lighting(scene=None):
+def _restore_saved_lighting(scene=None, reset_native=True):
     try:
+        if _native_enabled():
+            if reset_native or not _ADAPTIVE_ACTIVE[0]:
+                _apply_native_runtime(True)
+            else:
+                _apply_native_runtime(False)
+        else:
+            _adaptive_stop()
         if _enhanced_stored():
             _apply_enhanced(True, scene, False)
         else:
             _apply_hdr_engine(_hdr_enabled_saved())
-            _apply_fxaa_forced(False)
+            _apply_fxaa_forced(_native_enabled())
             _apply_builtin_shadow(_shadow_enabled_saved(), scene)
     except Exception as exc:  # noqa: BLE001
         _log("scene restore failed: %r" % (exc,))
@@ -734,7 +1143,15 @@ def _restore_saved_lighting(scene=None):
 
 def _scene_ready(*args):
     _PENDING_RESTORE[0] = False
-    _restore_saved_lighting(args[0] if args else None)
+    _restore_saved_lighting(args[0] if args else None, True)
+
+
+def _device_ready(*args):
+    if _RESOLUTION_APPLYING[0]:
+        return
+    if time.time() - _LAST_RESOLUTION_APPLY[0] < 1.0:
+        return
+    _restore_saved_lighting(None, False)
 
 
 def _deferred_restore():
@@ -743,7 +1160,7 @@ def _deferred_restore():
         return
     _PENDING_RESTORE[0] = False
     _log("deferred restore")
-    _restore_saved_lighting(None)
+    _restore_saved_lighting(None, False)
 
 
 def _schedule_restore():
@@ -1018,6 +1435,8 @@ def _wrap_platform_render():
                 _apply_hdr_engine(True)
                 _apply_fxaa_forced(True)
                 _apply_shadow_enhanced(True)
+            elif _native_enabled():
+                _apply_fxaa_forced(True)
             return result
 
         refresh_post_process._local_gfx = True
@@ -1025,6 +1444,22 @@ def _wrap_platform_render():
 
 
 _HOOKS = [False]
+
+
+def _wrap_platform_resolution():
+    module = _platform_module()
+    target = getattr(module, "Platform", None) if module else None
+    original = getattr(target, "refresh_resolution", None)
+    if not callable(original) or getattr(original, "_local_gfx_resolution", False):
+        return
+
+    def refresh_resolution(self):
+        if _native_enabled():
+            return _apply_native_resolution(self)
+        return original(self)
+
+    refresh_resolution._local_gfx_resolution = True
+    target.refresh_resolution = refresh_resolution
 
 
 def _install_scene_hooks():
@@ -1035,13 +1470,14 @@ def _install_scene_hooks():
         _log("event module unavailable")
         return
     registered = 0
-    for name in ("scene_loaded", "device_restored"):
+    for name, callback in (("scene_loaded", _scene_ready),
+                           ("device_restored", _device_ready)):
         signal = getattr(events, name, None)
         adder = getattr(signal, "add", None)
         if not callable(adder):
             continue
         try:
-            adder(_scene_ready)
+            adder(callback)
             registered += 1
         except Exception as exc:  # noqa: BLE001
             _log("%s hook failed: %r" % (name, exc))
@@ -1086,6 +1522,23 @@ def _wrap_platform_fps():
         platform_class.set_fps = platform_set_fps
 
 
+def _activate_runtime():
+    if _RUNTIME[0]:
+        return
+    _RUNTIME[0] = True
+    _wrap_platform_fps()
+    _wrap_engine_rate()
+    _wrap_platform_render()
+    _wrap_platform_resolution()
+    _install_scene_hooks()
+
+
+def activate():
+    _activate_runtime()
+    if _native_enabled():
+        _apply_native_runtime(True)
+
+
 def _wrap_engine_rate():
     current = getattr(game3d, "set_frame_rate", None)
     if current is None or getattr(current, "_local_gfx", False):
@@ -1127,6 +1580,7 @@ def install(namespace):
     original_loaded = panel_class.loaded
     original_on_loaded = panel_class.on_loaded
     original_click = panel_class.on_frame_setting_click
+    original_dpi_click = getattr(panel_class, "on_dpi_setting_click", None)
     switch_class = _wrap_switch_state(namespace)
     section = None
     if namespace:
@@ -1145,8 +1599,10 @@ def install(namespace):
         original_on_loaded(self)
         try:
             _install_options(self)
+            _install_resolution_option(self)
             _install_enhanced_row(self, switch_class)
             _sync(self)
+            _sync_resolution(self)
             _apply(_stored())
         except Exception as exc:  # noqa: BLE001
             _log("on_loaded hook failed: %r" % (exc,))
@@ -1159,14 +1615,27 @@ def install(namespace):
             _sync(self)
         return result
 
+    if callable(original_dpi_click):
+        def on_dpi_setting_click(self, widget, index, attribute):
+            if index in (0, 1, 2) and _native_requested():
+                _store_flag(NATIVE_KEY, 0)
+                _adaptive_stop()
+                if _resolution_api_available():
+                    _apply_fxaa_forced(_enhanced_stored())
+            result = original_dpi_click(self, widget, index, attribute)
+            if index in (0, 1, 2):
+                _sync_resolution(self)
+            return result
+
+        panel_class.on_dpi_setting_click = on_dpi_setting_click
+
     panel_class.loaded = loaded
     panel_class.on_loaded = on_loaded
     panel_class.on_frame_setting_click = on_frame_setting_click
     panel_class._local_graphics_installed = True
-    _wrap_platform_fps()
-    _wrap_engine_rate()
-    _wrap_platform_render()
-    _install_scene_hooks()
+    _activate_runtime()
+    if _native_enabled():
+        _apply_native_runtime(True)
     if _enhanced_stored():
         # scene.init_macros can block while a scene is still loading; the
         # scene_loaded hook applies immediately once the scene is complete,

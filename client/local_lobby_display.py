@@ -22,6 +22,11 @@ _HOOK_SPACING = 28.0
 
 def enter(scene_party_config):
     global _placement, _gate, _dancer_current, _stage_started
+    try:
+        import local_graphics_settings
+        local_graphics_settings.activate()
+    except Exception as error:
+        print("[lobby-display] native graphics activation failed: %s" % error)
     _placement = None
     _gate = None
     _dancer_current = None
